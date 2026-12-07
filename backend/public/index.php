@@ -11,6 +11,10 @@ $csrfToken = cjcCsrfToken();
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
     <title>CJC Clinic</title>
+    <link rel="icon" type="image/png" href="/assets/logo.png">
+    <link rel="shortcut icon" type="image/png" href="/assets/logo.png">
+    <link rel="apple-touch-icon" href="/assets/logo.png">
+    <meta name="theme-color" content="#A5192D">
     
     <!-- CSRF token for use by fetch() calls in JavaScript -->
     <meta name="csrf-token" content="<?php echo cjcEscape($csrfToken); ?>">
