@@ -302,6 +302,114 @@ const InventoryCatalog: React.FC = () => {
     return map;
   }, [batches, selectedBranchFilter]);
 
+  const deriveItemCode = (brandName?: string | null, genericName?: string | null): string => {
+    const source = (brandName && brandName.trim()) ? brandName.trim() : (genericName && genericName.trim() ? genericName.trim() : 'ITEM');
+    const upperSource = source.toUpperCase();
+    const upperGeneric = (genericName || '').toUpperCase();
+    const upperBrand = (brandName || '').toUpperCase();
+
+    if (upperSource.includes('PARACETAMOL') || upperGeneric.includes('PARACETAMOL')) {
+      if (upperBrand.includes('BIOGESIC')) return 'BIO';
+      return 'PCM';
+    }
+    if (upperSource.includes('AMOXICILLIN') || upperGeneric.includes('AMOXICILLIN') || upperBrand.includes('AMOXIL')) return 'AMX';
+    if (upperSource.includes('IBUPROFEN') || upperGeneric.includes('IBUPROFEN') || upperBrand.includes('MEDICOL')) return 'IBU';
+    if (upperSource.includes('ALCOHOL') || upperGeneric.includes('ALCOHOL')) return 'ALC';
+    if (upperSource.includes('NEO ZEP') || upperSource.includes('NEOZEP') || upperBrand.includes('NEOZEP')) return 'NEO';
+    if (upperSource.includes('BIOGESIC') || upperBrand.includes('BIOGESIC')) return 'BIO';
+    if (upperSource.includes('MEDICOL') || upperBrand.includes('MEDICOL')) return 'MED';
+
+    const clean = source.replace(/[^a-zA-Z0-9\s]/g, '').trim();
+    const words = clean.split(/\s+/).filter(Boolean);
+    if (words.length === 0) return 'ITEM';
+
+    if (words.length >= 2) {
+      if (words[0].length >= 3 && words[0].length <= 4) {
+        return words[0].toUpperCase();
+      }
+      const abbr = words.slice(0, 3).map(w => w[0].toUpperCase()).join('');
+      if (abbr.length >= 2) return abbr;
+    }
+
+    const w0 = words[0].toUpperCase();
+    return w0.length <= 3 ? w0 : w0.substring(0, 3);
+  };
+
+  const computeSuggestedBatch = (item: InventoryItem, itemBatches: InventoryBatch[] = []): string => {
+    const itemCode = deriveItemCode(item.brand_name, item.generic_name);
+    let detectedPrefix = 'BATCH';
+    let maxSeq = 0;
+
+    for (const b of itemBatches) {
+      const bNum = (b.batch_number || b.lot_number || '').trim();
+      if (!bNum) continue;
+
+      const m1 = bNum.match(/^(EXP|BATCH)-([A-Z0-9]+)-(\d+)$/i);
+      if (m1) {
+        detectedPrefix = m1[1].toUpperCase();
+        const num = parseInt(m1[3], 10);
+        if (!isNaN(num) && num > maxSeq) maxSeq = num;
+        continue;
+      }
+
+      const m2 = bNum.match(/^(EXP|BATCH)-(\d+)$/i);
+      if (m2) {
+        detectedPrefix = m2[1].toUpperCase();
+        const num = parseInt(m2[2], 10);
+        if (!isNaN(num) && num > maxSeq) maxSeq = num;
+        continue;
+      }
+
+      const m3 = bNum.match(/^([A-Z0-9]+)-(\d+)$/i);
+      if (m3) {
+        const num = parseInt(m3[2], 10);
+        if (!isNaN(num) && num > maxSeq) maxSeq = num;
+        continue;
+      }
+
+      const m4 = bNum.match(/^\d+$/);
+      if (m4) {
+        const num = parseInt(bNum, 10);
+        if (!isNaN(num) && num > maxSeq) maxSeq = num;
+      }
+    }
+
+    const nextSeq = String(maxSeq + 1).padStart(3, '0');
+    return `${detectedPrefix}-${itemCode}-${nextSeq}`;
+  };
+
+  const handleOpenAddBatch = async (item: InventoryItem) => {
+    const itemBatches = batchesByItemId.get(item.id) || [];
+    const localSuggested = computeSuggestedBatch(item, itemBatches);
+    
+    setNewBatch({
+      item_id: item.id,
+      clinic_branch: isSuperAdmin ? (newBatch.clinic_branch || userBranch || 'College Clinic') : (userBranch || 'College Clinic'),
+      batch_number: localSuggested,
+      stock_remaining: 1,
+      date_arrived: todayDateStr,
+      expired_on: '',
+      last_calibrated: '',
+      calibration_due: '',
+      calibration_notes: ''
+    });
+    setShowAddBatch(item.id);
+
+    try {
+      const res = await apiFetch(`/api/index.php?route=inventory&action=get_next_batch&item_id=${item.id}`);
+      if (res && res.suggested_batch) {
+        setNewBatch(prev => {
+          if (!prev.batch_number || prev.batch_number === localSuggested) {
+            return { ...prev, batch_number: res.suggested_batch };
+          }
+          return prev;
+        });
+      }
+    } catch {
+      // localSuggested fallback
+    }
+  };
+
   const getMainStock = (itemId: number) => {
     const itemBatches = batchesByItemId.get(itemId) || [];
     return itemBatches
@@ -752,7 +860,7 @@ const InventoryCatalog: React.FC = () => {
         setNewBatch({ item_id: 0, clinic_branch: userBranch || 'College Clinic', batch_number: '', stock_remaining: 1, date_arrived: new Date().toISOString().split('T')[0], expired_on: '', last_calibrated: '', calibration_due: '', calibration_notes: '' });
         fetchData();
       } else {
-        alert(res?.message || 'Failed to add batch.');
+        alert(res?.message || res?.error || 'Failed to add batch.');
       }
     } catch (err: any) {
       alert(err?.message || 'Network error adding batch.');
@@ -1289,7 +1397,7 @@ const InventoryCatalog: React.FC = () => {
                               <FiEdit3 size={16} />
                             </button>
 
-                            <button onClick={(e) => { e.stopPropagation(); setShowAddBatch(item.id); }} className="text-emerald-600 hover:text-emerald-800 p-1 mx-0.5 cursor-pointer" title="Restock (Add Batch)">
+                            <button onClick={(e) => { e.stopPropagation(); handleOpenAddBatch(item); }} className="text-emerald-600 hover:text-emerald-800 p-1 mx-0.5 cursor-pointer" title="Restock (Add Batch)">
                               <FiPlusCircle size={18} />
                             </button>
                             <button onClick={(e) => { e.stopPropagation(); setShowDispense(item.id); }} className="text-blue-600 hover:text-blue-800 p-1 mx-0.5 cursor-pointer" title="Dispense (FEFO)">
@@ -1976,56 +2084,98 @@ const InventoryCatalog: React.FC = () => {
       )}
 
       {/* Add Batch Modal */}
-      {showAddBatch && (
-        <div className="fixed inset-0 bg-black/50 flex items-center justify-center z-50">
-          <div className="bg-white p-6 rounded-lg w-full max-w-md shadow-xl">
-            <h3 className="text-lg font-bold mb-4">Restock (Add Batch)</h3>
-            <form onSubmit={handleAddBatch} className="space-y-3">
-              <div>
-                <label className="block text-sm font-medium mb-1">Clinic Branch</label>
-                <select 
-                  className="w-full border p-2 rounded disabled:bg-slate-100 disabled:text-slate-600 disabled:cursor-not-allowed" 
-                  value={isSuperAdmin ? newBatch.clinic_branch : userBranch} 
-                  disabled={!isSuperAdmin}
-                  onChange={e => setNewBatch({...newBatch, clinic_branch: e.target.value})}
-                >
-                  {isSuperAdmin ? (
-                    <>
-                      <option value="College Clinic">College Clinic</option>
-                      <option value="Basic Education Clinic">Basic Education Clinic</option>
-                      <option value="Power Campus Clinic">Power Campus Clinic</option>
-                    </>
-                  ) : (
-                    <option value={userBranch}>{userBranch}</option>
+      {/* Add Batch Modal */}
+      {showAddBatch && (() => {
+        const currentItem = items.find(i => i.id === showAddBatch);
+        return (
+          <div className="fixed inset-0 bg-black/50 flex items-center justify-center z-50 p-4">
+            <div className="bg-white p-6 rounded-2xl w-full max-w-md shadow-2xl border border-slate-100">
+              <div className="flex justify-between items-start mb-3 pb-2 border-b border-slate-100">
+                <div>
+                  <h3 className="text-lg font-bold text-slate-800">Restock (Add Batch)</h3>
+                  {currentItem && (
+                    <p className="text-xs text-slate-500 font-medium mt-0.5">
+                      <span className="font-bold text-slate-800">{currentItem.generic_name}</span>
+                      {currentItem.brand_name ? ` (${currentItem.brand_name})` : ''}
+                      {currentItem.dosage ? ` • ${currentItem.dosage}` : ''}
+                    </p>
                   )}
-                </select>
-              </div>
-              <div>
-                <label className="block text-sm font-medium mb-1">Quantity <span className="text-red-500">*</span></label>
-                <input required type="number" min="1" className="w-full border p-2 rounded" value={newBatch.stock_remaining} onChange={e => setNewBatch({...newBatch, stock_remaining: parseInt(e.target.value)})} />
-              </div>
-              <div>
-                <label className="block text-sm font-medium mb-1">Batch Number</label>
-                <input type="text" className="w-full border p-2 rounded" value={newBatch.batch_number} onChange={e => setNewBatch({...newBatch, batch_number: e.target.value})} />
-              </div>
-              <div className="flex space-x-2">
-                <div className="flex-1">
-                  <label className="block text-sm font-medium mb-1">Date Arrived</label>
-                  <input type="date" className="w-full border p-2 rounded" value={newBatch.date_arrived} onChange={e => setNewBatch({...newBatch, date_arrived: e.target.value})} />
                 </div>
-                <div className="flex-1">
-                  <label className="block text-sm font-medium mb-1">Expiry Date</label>
-                  <input type="date" className="w-full border p-2 rounded" value={newBatch.expired_on} onChange={e => setNewBatch({...newBatch, expired_on: e.target.value})} />
+                <button type="button" onClick={() => setShowAddBatch(null)} className="text-slate-400 hover:text-slate-600 font-bold text-lg p-1">✕</button>
+              </div>
+
+              <form onSubmit={handleAddBatch} className="space-y-3">
+                <div>
+                  <label className="block text-xs font-semibold text-slate-700 mb-1">Clinic Branch</label>
+                  <select 
+                    className="w-full border border-slate-300 p-2 rounded-xl text-sm disabled:bg-slate-100 disabled:text-slate-600 disabled:cursor-not-allowed focus:outline-none focus:border-[#8c1526]" 
+                    value={isSuperAdmin ? newBatch.clinic_branch : userBranch} 
+                    disabled={!isSuperAdmin}
+                    onChange={e => setNewBatch({...newBatch, clinic_branch: e.target.value})}
+                  >
+                    {isSuperAdmin ? (
+                      <>
+                        <option value="College Clinic">College Clinic</option>
+                        <option value="Basic Education Clinic">Basic Education Clinic</option>
+                        <option value="Power Campus Clinic">Power Campus Clinic</option>
+                      </>
+                    ) : (
+                      <option value={userBranch}>{userBranch}</option>
+                    )}
+                  </select>
                 </div>
-              </div>
-              <div className="flex justify-end space-x-2 mt-4">
-                <button type="button" onClick={() => setShowAddBatch(null)} className="px-4 py-2 border rounded">Cancel</button>
-                <button type="submit" className="px-4 py-2 bg-emerald-600 text-white rounded">Add Stock</button>
-              </div>
-            </form>
+                <div>
+                  <label className="block text-xs font-semibold text-slate-700 mb-1">Quantity <span className="text-red-500">*</span></label>
+                  <input required type="number" min="1" className="w-full border border-slate-300 p-2 rounded-xl text-sm font-bold focus:outline-none focus:border-[#8c1526]" value={newBatch.stock_remaining} onChange={e => setNewBatch({...newBatch, stock_remaining: parseInt(e.target.value) || 1})} />
+                </div>
+                <div>
+                  <div className="flex items-center justify-between mb-1">
+                    <label className="block text-xs font-semibold text-slate-700">Batch Number</label>
+                    {currentItem && (
+                      <button 
+                        type="button" 
+                        onClick={() => {
+                          const itemBatches = batchesByItemId.get(currentItem.id) || [];
+                          const suggested = computeSuggestedBatch(currentItem, itemBatches);
+                          setNewBatch(prev => ({ ...prev, batch_number: suggested }));
+                        }}
+                        className="text-[11px] text-[#8c1526] hover:underline font-semibold cursor-pointer flex items-center gap-1"
+                        title="Recompute uniform batch number"
+                      >
+                        ↺ Suggest Uniform Code
+                      </button>
+                    )}
+                  </div>
+                  <input 
+                    type="text" 
+                    className="w-full border border-slate-300 p-2 rounded-xl text-sm font-mono focus:outline-none focus:border-[#8c1526]" 
+                    value={newBatch.batch_number} 
+                    onChange={e => setNewBatch({...newBatch, batch_number: e.target.value})} 
+                    placeholder="e.g. BATCH-AMX-002"
+                  />
+                  <p className="text-[10px] text-slate-400 mt-1">
+                    Uniform identity format: <strong className="text-slate-600 font-mono">[Prefix]-[Item Code]-[Seq]</strong>. Consistent across all restocks.
+                  </p>
+                </div>
+                <div className="flex space-x-2">
+                  <div className="flex-1">
+                    <label className="block text-xs font-semibold text-slate-700 mb-1">Date Arrived</label>
+                    <input type="date" className="w-full border border-slate-300 p-2 rounded-xl text-sm focus:outline-none focus:border-[#8c1526]" value={newBatch.date_arrived} onChange={e => setNewBatch({...newBatch, date_arrived: e.target.value})} />
+                  </div>
+                  <div className="flex-1">
+                    <label className="block text-xs font-semibold text-slate-700 mb-1">Expiry Date</label>
+                    <input type="date" className="w-full border border-slate-300 p-2 rounded-xl text-sm focus:outline-none focus:border-[#8c1526]" value={newBatch.expired_on} onChange={e => setNewBatch({...newBatch, expired_on: e.target.value})} />
+                  </div>
+                </div>
+                <div className="flex justify-end space-x-2 mt-4 pt-2 border-t border-slate-100">
+                  <button type="button" onClick={() => setShowAddBatch(null)} className="px-4 py-2 border border-slate-200 rounded-xl text-xs font-bold text-slate-600 hover:text-slate-800">Cancel</button>
+                  <button type="submit" className="px-5 py-2 bg-emerald-600 hover:bg-emerald-700 text-white rounded-xl text-xs font-bold shadow-md transition-colors">Add Stock</button>
+                </div>
+              </form>
+            </div>
           </div>
-        </div>
-      )}
+        );
+      })()}
 
       {/* Dispense Modal */}
       {showDispense && (() => {

@@ -100,6 +100,25 @@ export async function apiFetch(endpoint: string, options: RequestInit = {}) {
     try {
       data = text ? JSON.parse(text) : {};
     } catch {
+      // If server response had PHP warnings or HTML before JSON, attempt to extract JSON
+      const jsonStart = text.indexOf('{');
+      const jsonArrayStart = text.indexOf('[');
+      const startIdx = (jsonStart !== -1 && jsonArrayStart !== -1)
+        ? Math.min(jsonStart, jsonArrayStart)
+        : (jsonStart !== -1 ? jsonStart : jsonArrayStart);
+
+      if (startIdx !== -1) {
+        try {
+          data = JSON.parse(text.substring(startIdx));
+          if (method === 'GET' && data) {
+            handleCacheResponse(endpoint, data);
+          }
+          return data;
+        } catch {
+          // fallback to error reporting below
+        }
+      }
+
       const cleanText = text.replace(/<[^>]*>?/gm, ' ').replace(/\s+/g, ' ').trim();
       return {
         success: false,

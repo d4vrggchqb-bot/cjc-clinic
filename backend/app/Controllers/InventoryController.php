@@ -455,20 +455,30 @@ class InventoryController extends BaseController {
             $semester = !empty($input['restock_semester']) ? trim($input['restock_semester']) : $defaultSem;
             $schoolYear = !empty($input['school_year']) ? trim($input['school_year']) : $defaultSY;
 
+            $itemId = (int)($input['item_id'] ?? 0);
+            $batchNo = trim($input['batch_number'] ?? '');
+            $lotNo = trim($input['lot_number'] ?? ($batchNo ?: ''));
+            if (empty($lotNo)) {
+                $lotNo = 'LOT-' . date('Y') . '-' . str_pad((string)$itemId, 4, '0', STR_PAD_LEFT) . '-' . substr(uniqid(), -4);
+            }
+            if (empty($batchNo)) {
+                $batchNo = $lotNo;
+            }
+
             $stmt = $pdo->prepare("
                 INSERT INTO inventory_batches 
                 (item_id, clinic_branch, batch_number, lot_number, stock_remaining, main_stock, drawer_stock, date_arrived, expired_on, restock_semester, school_year, last_calibrated, calibration_due, calibration_notes, status) 
                 VALUES (?, ?, ?, ?, ?, ?, 0, ?, ?, ?, ?, ?, ?, ?, 'active')
             ");
             $stmt->execute([
-                $input['item_id'],
+                $itemId,
                 $branch,
-                $input['batch_number'] ?? $lotNo,
+                $batchNo,
                 $lotNo,
                 $input['stock_remaining'],
                 $input['stock_remaining'],
                 $dateArrived,
-                $input['expired_on'] ?? null,
+                !empty($input['expired_on']) ? $input['expired_on'] : null,
                 $semester,
                 $schoolYear,
                 !empty($input['last_calibrated']) ? $input['last_calibrated'] : null,
@@ -822,22 +832,120 @@ class InventoryController extends BaseController {
     public function getNextBatchNumber() {
         if ($_SERVER['REQUEST_METHOD'] !== 'GET') $this->jsonResponse(['error' => 'Method not allowed'], 405);
         cjcRequireAuth();
-        $genericName = $_GET['generic_name'] ?? '';
-        $category = $_GET['category'] ?? '';
+        
+        $itemId = (int)($_GET['item_id'] ?? 0);
+        $genericName = trim($_GET['generic_name'] ?? '');
+        $brandName = trim($_GET['brand_name'] ?? '');
+        $category = trim($_GET['category'] ?? '');
         
         $pdo = cjcDatabaseConnection();
-        $stmt = $pdo->prepare("
-            SELECT COUNT(*) as cnt 
-            FROM inventory_batches b
-            JOIN inventory_items i ON b.item_id = i.id
-            WHERE i.generic_name = ? AND i.category = ?
-        ");
-        $stmt->execute([$genericName, $category]);
-        $result = $stmt->fetch();
-        $count = (int)($result['cnt'] ?? 0);
         
-        $nextNumber = str_pad($count + 1, 3, '0', STR_PAD_LEFT);
-        $this->jsonResponse(['suggested_batch' => "BATCH-$nextNumber"]);
+        $item = null;
+        if ($itemId > 0) {
+            $stmt = $pdo->prepare("SELECT id, generic_name, brand_name, category FROM inventory_items WHERE id = ?");
+            $stmt->execute([$itemId]);
+            $item = $stmt->fetch(PDO::FETCH_ASSOC);
+        } elseif (!empty($genericName)) {
+            $sql = "SELECT id, generic_name, brand_name, category FROM inventory_items WHERE generic_name = ?";
+            $params = [$genericName];
+            if (!empty($category)) {
+                $sql .= " AND category = ?";
+                $params[] = $category;
+            }
+            $stmt = $pdo->prepare($sql . " LIMIT 1");
+            $stmt->execute($params);
+            $item = $stmt->fetch(PDO::FETCH_ASSOC);
+        }
+        
+        if ($item) {
+            $itemId = (int)$item['id'];
+            $genericName = $item['generic_name'] ?? $genericName;
+            $brandName = $item['brand_name'] ?? $brandName;
+            $category = $item['category'] ?? $category;
+        }
+        
+        $itemCode = $this->deriveItemCode($brandName, $genericName);
+        
+        $existingBatches = [];
+        if ($itemId > 0) {
+            $bStmt = $pdo->prepare("SELECT batch_number, lot_number FROM inventory_batches WHERE item_id = ? ORDER BY id ASC");
+            $bStmt->execute([$itemId]);
+            $existingBatches = $bStmt->fetchAll(PDO::FETCH_ASSOC);
+        }
+        
+        $detectedPrefix = null;
+        $maxSeq = 0;
+        
+        foreach ($existingBatches as $b) {
+            $bNum = trim($b['batch_number'] ?? ($b['lot_number'] ?? ''));
+            if (empty($bNum)) continue;
+            
+            if (preg_match('/^(EXP|BATCH)-([A-Z0-9]+)-(\d+)$/i', $bNum, $matches)) {
+                $detectedPrefix = strtoupper($matches[1]);
+                $num = (int)$matches[3];
+                if ($num > $maxSeq) $maxSeq = $num;
+            } elseif (preg_match('/^(EXP|BATCH)-(\d+)$/i', $bNum, $matches)) {
+                $detectedPrefix = strtoupper($matches[1]);
+                $num = (int)$matches[2];
+                if ($num > $maxSeq) $maxSeq = $num;
+            } elseif (preg_match('/^([A-Z0-9]+)-(\d+)$/i', $bNum, $matches)) {
+                $num = (int)$matches[2];
+                if ($num > $maxSeq) $maxSeq = $num;
+            } elseif (preg_match('/^\d+$/', $bNum)) {
+                $num = (int)$bNum;
+                if ($num > $maxSeq) $maxSeq = $num;
+            }
+        }
+        
+        $nextSeq = str_pad($maxSeq + 1, 3, '0', STR_PAD_LEFT);
+        $prefix = $detectedPrefix ? $detectedPrefix : 'BATCH';
+        $suggestedBatch = "{$prefix}-{$itemCode}-{$nextSeq}";
+        
+        $this->jsonResponse([
+            'success' => true,
+            'suggested_batch' => $suggestedBatch,
+            'item_code' => $itemCode,
+            'next_seq' => $nextSeq,
+            'prefix' => $prefix
+        ]);
+    }
+
+    private function deriveItemCode($brandName, $genericName) {
+        $source = !empty($brandName) ? trim($brandName) : trim($genericName);
+        $upperSource = strtoupper($source);
+        $upperGeneric = strtoupper(trim($genericName ?? ''));
+        $upperBrand = strtoupper(trim($brandName ?? ''));
+
+        if (strpos($upperSource, 'PARACETAMOL') !== false || strpos($upperGeneric, 'PARACETAMOL') !== false) {
+            if (strpos($upperBrand, 'BIOGESIC') !== false) return 'BIO';
+            return 'PCM';
+        }
+        if (strpos($upperSource, 'AMOXICILLIN') !== false || strpos($upperGeneric, 'AMOXICILLIN') !== false || strpos($upperBrand, 'AMOXIL') !== false) return 'AMX';
+        if (strpos($upperSource, 'IBUPROFEN') !== false || strpos($upperGeneric, 'IBUPROFEN') !== false || strpos($upperBrand, 'MEDICOL') !== false) return 'IBU';
+        if (strpos($upperSource, 'ALCOHOL') !== false || strpos($upperGeneric, 'ALCOHOL') !== false) return 'ALC';
+        if (strpos($upperSource, 'NEO ZEP') !== false || strpos($upperSource, 'NEOZEP') !== false || strpos($upperBrand, 'NEOZEP') !== false || strpos($upperBrand, 'NEO ZEP') !== false) return 'NEO';
+        if (strpos($upperSource, 'BIOGESIC') !== false || strpos($upperBrand, 'BIOGESIC') !== false) return 'BIO';
+        if (strpos($upperSource, 'MEDICOL') !== false || strpos($upperBrand, 'MEDICOL') !== false) return 'MED';
+
+        $clean = preg_replace('/[^a-zA-Z0-9\s]/', '', $source);
+        $words = array_values(array_filter(explode(' ', $clean)));
+
+        if (empty($words)) return 'ITEM';
+
+        if (count($words) >= 2) {
+            if (strlen($words[0]) >= 3 && strlen($words[0]) <= 4) {
+                return strtoupper($words[0]);
+            }
+            $abbr = '';
+            foreach ($words as $w) {
+                $abbr .= strtoupper($w[0]);
+                if (strlen($abbr) >= 3) break;
+            }
+            if (strlen($abbr) >= 2) return $abbr;
+        }
+
+        $w0 = strtoupper($words[0]);
+        return strlen($w0) <= 3 ? $w0 : substr($w0, 0, 3);
     }
 
     // --- PREDICTIVE INVENTORY ALERTS (AI / PYTHON) ---
